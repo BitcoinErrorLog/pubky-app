@@ -99,7 +99,8 @@ vi.mock('@/controllers/file/file', () => ({
     commitCreate: vi.fn(),
   },
 }));
-vi.mock('@/pipes/user/user.validator', () => ({
+vi.mock('@/pipes/user/user.validator', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/pipes/user/user.validator')>()),
   UserValidator: {
     check: vi.fn(),
   },
@@ -542,6 +543,15 @@ describe('CreateProfileForm', () => {
     expect(avatar).toHaveClass('h-48', 'w-48', 'bg-muted', 'cursor-pointer');
     expect(avatar).toHaveAttribute('role', 'button');
     expect(avatar).toHaveAttribute('aria-label', 'Choose avatar image');
+  });
+
+  it('shows the avatar validation message when an image is required', async () => {
+    const { container } = render(<CreateProfileForm />);
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+
+    fireEvent.change(input, { target: { files: [new File(['text'], 'note.txt', { type: 'text/plain' })] } });
+
+    expect(await screen.findByText('Avatar must be an image file')).toHaveClass('text-error-foreground');
   });
 
   it('handles file selection', async () => {

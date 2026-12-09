@@ -56,7 +56,7 @@ describe('generateMetadata', () => {
     const metadata = await generateMetadata({
       params: Promise.resolve({
         userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
-        postId: 'missing-post',
+        postId: '0032PARTQP4G1',
       }),
     });
 
@@ -105,11 +105,14 @@ describe('generateMetadata', () => {
       .mockResolvedValueOnce(jsonResponse({ kind: 'collection', content: '{"name":"Art"}' }));
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(metadata).toEqual({
-      alternates: { canonical: '/collections/o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy/post-1' },
+      alternates: { canonical: '/collections/o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy/0032PARTQP4G0' },
     });
   });
 
@@ -120,14 +123,29 @@ describe('generateMetadata', () => {
       .mockResolvedValueOnce(jsonResponse({ kind: 'note', content: 'hello world' }));
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(metadata.title).toBe('Alice on Pubky');
     expect(metadata.description).toBe('hello world');
     // Dynamic opengraph-image/twitter-image supply the image; no static one here.
-    expect(metadata.openGraph).not.toHaveProperty('images');
-    expect(metadata.twitter).not.toHaveProperty('images');
+    expect(metadata.openGraph).toHaveProperty('images', [
+      expect.objectContaining({
+        url: expect.stringMatching(/opengraph-image\?v=0\.0\.0-test$/),
+        type: 'image/png',
+        alt: 'Pubky post preview',
+      }),
+    ]);
+    expect(metadata.twitter).toHaveProperty('images', [
+      expect.objectContaining({
+        url: expect.stringMatching(/twitter-image\?v=0\.0\.0-test$/),
+        type: 'image/png',
+        alt: 'Pubky post preview',
+      }),
+    ]);
   });
 
   it('swaps raw pubky mentions in the description for display names, like the app renders them', async () => {
@@ -139,7 +157,10 @@ describe('generateMetadata', () => {
       .mockResolvedValueOnce(jsonResponse({ id: mentioned, name: 'Bob' }));
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(metadata.description).toBe('gm @Bob and @Bob');
@@ -157,7 +178,10 @@ describe('generateMetadata', () => {
       );
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(metadata.description).toBe(`About pk:${mentioned}`);
@@ -172,7 +196,10 @@ describe('generateMetadata', () => {
       .mockResolvedValueOnce(jsonResponse({ id: mentioned, name: 'Bob' }));
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(metadata.description).toBe('gm @Bob welcome');
@@ -185,7 +212,10 @@ describe('generateMetadata', () => {
       .mockResolvedValueOnce(jsonResponse({ kind: 'note', content: '' }));
 
     const metadata = await generateMetadata({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     // Title is present (not an empty {} that would fall back to parent metadata),
@@ -219,10 +249,10 @@ describe('PostPage (collection redirect)', () => {
 
       await expect(
         PostPage({
-          params: Promise.resolve({ userId, postId: 'post-1' }),
+          params: Promise.resolve({ userId, postId: '0032PARTQP4G0' }),
         }),
       ).rejects.toThrow('NEXT_REDIRECT');
-      expect(permanentRedirect).toHaveBeenCalledWith(`/collections/${userId}/post-1`);
+      expect(permanentRedirect).toHaveBeenCalledWith(`/collections/${userId}/0032PARTQP4G0`);
     },
   );
 
@@ -232,22 +262,32 @@ describe('PostPage (collection redirect)', () => {
       .mockResolvedValueOnce(jsonResponse({ kind: 'note', content: 'hi' }));
 
     const element = await PostPage({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(permanentRedirect).not.toHaveBeenCalled();
-    expect(getPostElement(element).props.postId).toBe('o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy:post-1');
+    expect(getPostElement(element).props.postId).toBe(
+      'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy:0032PARTQP4G0',
+    );
   });
 
   it('renders the post (no redirect) when the kind lookup fails', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('nexus down'));
 
     const element = await PostPage({
-      params: Promise.resolve({ userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy', postId: 'post-1' }),
+      params: Promise.resolve({
+        userId: 'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy',
+        postId: '0032PARTQP4G0',
+      }),
     });
 
     expect(permanentRedirect).not.toHaveBeenCalled();
-    expect(getPostElement(element).props.postId).toBe('o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy:post-1');
+    expect(getPostElement(element).props.postId).toBe(
+      'o1gg96ewuojmopcjbz8895478wdtxtzzber7aezq6ror5a91j7dy:0032PARTQP4G0',
+    );
     expect(document.querySelector('link[rel="preload"]')).toBeNull();
   });
 });
@@ -268,7 +308,7 @@ describe('PostPage (cover preload)', () => {
       .mockResolvedValueOnce(jsonResponse({ name: 'Alice' }))
       .mockResolvedValueOnce(jsonResponse(post));
 
-    const element = await PostPage({ params: Promise.resolve({ userId: AUTHOR, postId: 'post-1' }) });
+    const element = await PostPage({ params: Promise.resolve({ userId: AUTHOR, postId: '0032PARTQP4G0' }) });
     return render(element);
   };
 

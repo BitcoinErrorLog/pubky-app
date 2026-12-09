@@ -2,16 +2,18 @@ import { webcrypto } from 'node:crypto';
 import type { GrantAuthFlow, Pubky } from '@synonymdev/pubky';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_CAPABILITIES } from '@/config/auth';
+import { createAuthApprovalMismatchError, isAuthApprovalMismatchError } from '@/libs/error/auth-flow-canceled';
 import { asOpaque } from '@/test-utils/type-assertions';
 import { createTestWebLocks } from '@/test-utils/web-locks';
 import { type GrantFlowRequest, GrantFlowService } from './grant-flow';
 
+const approvals = vi.hoisted(() => ({ next: undefined as Promise<never> | undefined }));
 vi.mock('@/config/network', async (original) => ({
   ...(await original<typeof import('@/config/network')>()),
   getHomeserver: () => '5a1diz4pghi47ywdfyfzpit5f3bdomzt4pugpbmq4rngdd4iub4y',
 }));
 vi.mock('./homeserver.utils', () => ({
-  createCancelableAuthApproval: () => ({ awaitApproval: new Promise(() => {}), cancel: vi.fn() }),
+  createCancelableAuthApproval: () => ({ awaitApproval: approvals.next ?? new Promise(() => {}), cancel: vi.fn() }),
 }));
 const savedKey = 'pubky-app-pending-grant-v1';
 const request: GrantFlowRequest = { purpose: 'signin', capabilities: APP_CAPABILITIES, generation: 'generation' };
@@ -39,6 +41,7 @@ beforeEach(() => {
   GrantFlowService.clear();
 });
 afterEach(() => {
+  approvals.next = undefined;
   vi.restoreAllMocks();
   GrantFlowService.clear();
   vi.useRealTimers();
@@ -50,10 +53,12 @@ describe('pending Ring grant flow', () => {
     'saves the actual %s mode before displaying a link and resumes with the matching SDK method',
     async (mode) => {
       const sdk = makeSdk(makeFlow(mode));
-      await GrantFlowService.start(sdk, request);
+      const first = await GrantFlowService.start(sdk, request);
       const record = JSON.parse(sessionStorage.getItem(savedKey)!);
       expect(record.mode).toBe(mode);
-      await GrantFlowService.start(sdk, request);
+      expect(first.flowId).toBe(record.id);
+      const resumed = await GrantFlowService.start(sdk, request);
+      expect(resumed.flowId).toBe(first.flowId);
       expect(sdk.startGrantAuthFlow).toHaveBeenCalledOnce();
       expect(mode === 'delegated' ? sdk.resumeDelegatedGrantAuthFlow : sdk.resumeGrantAuthFlow).toHaveBeenCalledWith(
         `${mode}-state`,
@@ -65,6 +70,7 @@ describe('pending Ring grant flow', () => {
     { purpose: 'upgrade' as const },
     { capabilities: '/pub/pubky.app/:rw,/priv/social/:rw' as const },
     { expectedPubky: 'another-account' },
+    { expectedSigner: 'another-account' },
     { purpose: 'signup' as const, inviteCode: 'invite' },
     { fresh: true },
     { xCallback: { xSource: 'Pubky', xSuccess: 'https://app.example/passport/return?attempt=2' } },
@@ -74,6 +80,46 @@ describe('pending Ring grant flow', () => {
     await GrantFlowService.start(sdk, { ...request, ...change });
     expect(sdk.startGrantAuthFlow).toHaveBeenCalledTimes(2);
     expect(sdk.resumeDelegatedGrantAuthFlow).not.toHaveBeenCalled();
+  });
+  it('passes the expected signer to the SDK only when the request names one', async () => {
+    const sdk = makeSdk();
+    await GrantFlowService.start(sdk, { ...request, purpose: 'upgrade', expectedSigner: 'signed-in-pubky' });
+    expect(sdk.startGrantAuthFlow).toHaveBeenLastCalledWith(
+      APP_CAPABILITIES,
+      expect.anything(),
+      expect.objectContaining({ expectedSigner: 'signed-in-pubky' }),
+    );
+    await GrantFlowService.start(sdk, { ...request, fresh: true });
+    expect(sdk.startGrantAuthFlow).toHaveBeenLastCalledWith(
+      APP_CAPABILITIES,
+      expect.anything(),
+      expect.not.objectContaining({ expectedSigner: expect.anything() }),
+    );
+  });
+  it('does not resume a hinted flow for a request without the hint', async () => {
+    const sdk = makeSdk();
+    await GrantFlowService.start(sdk, { ...request, expectedSigner: 'signed-in-pubky' });
+    await GrantFlowService.start(sdk, request);
+    expect(sdk.startGrantAuthFlow).toHaveBeenCalledTimes(2);
+    expect(sdk.startGrantAuthFlow).toHaveBeenLastCalledWith(
+      APP_CAPABILITIES,
+      expect.anything(),
+      expect.not.objectContaining({ expectedSigner: expect.anything() }),
+    );
+    expect(sdk.resumeDelegatedGrantAuthFlow).not.toHaveBeenCalled();
+  });
+  it('returns the validated session relay used to start or resume the grant flow', async () => {
+    const sdk = makeSdk();
+    const started = await GrantFlowService.start(sdk, request);
+    expect(started.relay).toBeTruthy();
+    expect(sdk.startGrantAuthFlow).toHaveBeenCalledWith(
+      request.capabilities,
+      expect.anything(),
+      expect.objectContaining({ relay: started.relay }),
+    );
+
+    const resumed = await GrantFlowService.start(sdk, request);
+    expect(resumed.relay).toBe(started.relay);
   });
   it('passes Passport callbacks to the SDK and binds resume to the popup attempt', async () => {
     const sdk = makeSdk();
@@ -87,6 +133,29 @@ describe('pending Ring grant flow', () => {
     await GrantFlowService.start(sdk, request);
     expect(sdk.startGrantAuthFlow).toHaveBeenCalledTimes(2);
     expect(sdk.resumeDelegatedGrantAuthFlow).not.toHaveBeenCalled();
+  });
+  it('uses signedApprovalV1 for passkey flows and never writes flow key material to sessionStorage', async () => {
+    const sdk = makeSdk();
+    await GrantFlowService.start(sdk, request);
+    expect(sessionStorage.getItem(savedKey)).not.toBeNull();
+
+    await GrantFlowService.start(sdk, { ...request, fresh: true, passkey: true });
+
+    expect(sdk.startGrantAuthFlow).toHaveBeenLastCalledWith(
+      request.capabilities,
+      expect.anything(),
+      expect.objectContaining({ approvalFormat: 'signedApprovalV1' }),
+    );
+    expect(sessionStorage.getItem(savedKey)).toBeNull();
+
+    await GrantFlowService.start(sdk, { ...request, fresh: true, passkey: true, expectedSigner: 'expected-pubky' });
+
+    expect(sdk.startGrantAuthFlow).toHaveBeenLastCalledWith(
+      request.capabilities,
+      expect.anything(),
+      expect.objectContaining({ approvalFormat: 'signedApprovalV1', expectedSigner: 'expected-pubky' }),
+    );
+    expect(sessionStorage.getItem(savedKey)).toBeNull();
   });
   it('does not duplicate a plaintext invite in binding metadata', async () => {
     const sdk = makeSdk();
@@ -124,6 +193,38 @@ describe('pending Ring grant flow', () => {
     const saved = sessionStorage.getItem(savedKey);
     first.completeAuthFlow?.();
     expect(sessionStorage.getItem(savedKey)).toBe(saved);
+  });
+  describe('wrong-key approval refused by the SDK', () => {
+    const hinted: GrantFlowRequest = { ...request, purpose: 'upgrade', expectedSigner: 'signed-in-pubky' };
+    const refusable = () => {
+      let refuse!: (error: unknown) => void;
+      approvals.next = new Promise<never>((_, reject) => {
+        refuse = reject;
+      });
+      return (error: unknown) => refuse(error);
+    };
+
+    it('discards the pending flow that owns the refused approval', async () => {
+      const refuse = refusable();
+      const flow = await GrantFlowService.start(makeSdk(), hinted);
+      expect(sessionStorage.getItem(savedKey)).not.toBeNull();
+      refuse(createAuthApprovalMismatchError('identity'));
+      await expect(flow.awaitApproval).rejects.toSatisfy(isAuthApprovalMismatchError);
+      expect(sessionStorage.getItem(savedKey)).toBeNull();
+    });
+
+    it('leaves a newer pending flow in place when the refusal belongs to a superseded flow', async () => {
+      const sdk = makeSdk();
+      const refuse = refusable();
+      const first = await GrantFlowService.start(sdk, hinted);
+      approvals.next = undefined;
+      await GrantFlowService.start(sdk, { ...hinted, fresh: true });
+      const newer = sessionStorage.getItem(savedKey);
+      expect(newer).not.toBeNull();
+      refuse(createAuthApprovalMismatchError('identity'));
+      await expect(first.awaitApproval).rejects.toSatisfy(isAuthApprovalMismatchError);
+      expect(sessionStorage.getItem(savedKey)).toBe(newer);
+    });
   });
   it('cancel during asynchronous start prevents a late pending record', async () => {
     const flow = makeFlow();

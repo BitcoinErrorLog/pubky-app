@@ -3,6 +3,7 @@
 import { useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { Link } from 'lucide-react';
+import { useTranslations } from 'next-intl';
 import { SETTINGS_ROUTES } from '@/app/routes';
 import { Button } from '@/atoms/Button/Button';
 import { Container } from '@/atoms/Container/Container';
@@ -15,6 +16,7 @@ import { DialogCheckLink } from '@/organisms/DialogCheckLink/DialogCheckLink';
 import type { ProfilePageLinksProps } from './ProfilePageLinks.types';
 
 export function ProfilePageLinks({ links, isOwnProfile = false }: ProfilePageLinksProps) {
+  const ui = useTranslations('ProfilePageLinks');
   const router = useRouter();
   const { dialogOpen, setDialogOpen, clickedLink, handleLinkClick } = useLinkConfirmation();
   const handleAddLinkClick = () => {
@@ -40,7 +42,7 @@ export function ProfilePageLinks({ links, isOwnProfile = false }: ProfilePageLin
     <>
       <Container>
         <Heading level={2} size="lg" className="font-light text-muted-foreground">
-          {'Links'}
+          {ui('links')}
         </Heading>
 
         <Container>
@@ -52,10 +54,14 @@ export function ProfilePageLinks({ links, isOwnProfile = false }: ProfilePageLin
                 href={link.url}
                 data-cy={`profile-link-${link.label.toLowerCase()}`}
                 onClick={(e) => handleLinkClick(link.url, e)}
-                className="flex cursor-pointer items-center gap-2.5 py-1"
+                className="flex cursor-pointer items-start gap-2.5 py-1"
               >
-                <Icon size={16} className="shrink-0 text-foreground" />
-                <Typography as="span" className="flex-1 text-base font-medium text-secondary-foreground">
+                {/* mt-1 centres the 16px icon on the first 24px line, so a wrapped title keeps it at the top. */}
+                <Icon size={16} className="mt-1 shrink-0 text-foreground" />
+                <Typography
+                  as="span"
+                  className="min-w-0 flex-1 text-base font-medium wrap-anywhere text-secondary-foreground"
+                >
                   {link.label}
                 </Typography>
               </a>
@@ -63,7 +69,7 @@ export function ProfilePageLinks({ links, isOwnProfile = false }: ProfilePageLin
           })}
           {transformedLinks.length === 0 && (
             <Typography as="span" className="text-base font-medium text-muted-foreground">
-              {'No links added yet.'}
+              {ui('noLinksAddedYet')}
             </Typography>
           )}
 
@@ -77,7 +83,7 @@ export function ProfilePageLinks({ links, isOwnProfile = false }: ProfilePageLin
             >
               <Link size={16} className="text-foreground" />
               <Typography as="span" className="text-sm font-bold">
-                {'Add Link'}
+                {ui('addLink')}
               </Typography>
             </Button>
           )}

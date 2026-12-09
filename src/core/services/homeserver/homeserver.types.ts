@@ -26,6 +26,15 @@ export type TGenerateAuthUrlResult = {
   cancelAuthFlow: () => void;
   /** Drop resumable material only after the completed session has been persisted. */
   completeAuthFlow?: () => void;
+  /** Validated HTTP relay URL bound to this grant flow session. */
+  relay?: string;
+  /** Random non-secret attempt UUID preserved across reload/orphan resumption of this grant flow. */
+  flowId?: string;
+  /**
+   * In-memory X25519 private key matching `epk` on passkey sign-in attempts, used only to
+   * decrypt best-effort encrypted refusal report UX hints from Pubky Ring. Never persisted.
+   */
+  reportDecryptKey?: Uint8Array;
 };
 
 export type CancelableAuthApproval = {
@@ -99,6 +108,11 @@ export type THomeserverListParams = {
   cursor?: string;
   reverse?: boolean;
   limit?: number;
+  /**
+   * List through a session that is not (yet) in the auth store, e.g. the social migration gate
+   * (ADR-0026). Without it, the active session resolves owned paths and other URLs use public storage.
+   */
+  session?: Session;
 };
 
 export type THomeserverListAllParams = Pick<THomeserverListParams, 'baseDirectory'>;

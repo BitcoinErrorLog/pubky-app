@@ -10,7 +10,7 @@ import {
 import { z } from 'zod';
 import { getAuthClientId } from '@/config/auth';
 import { getDefaultHttpRelay, getDeployEnv, getHomeserver, getTestnet } from '@/config/network';
-import { createCanceledError } from '@/libs/error/auth-flow-canceled';
+import { createCanceledError, isAuthApprovalMismatchError } from '@/libs/error/auth-flow-canceled';
 import { isIosDevice } from '@/libs/pwa/platform';
 import { isPubkyErrorLike } from './error.utils';
 import type { TGenerateAuthUrlResult } from './homeserver.types';
@@ -34,9 +34,22 @@ export interface GrantFlowRequest {
   capabilities: Capabilities;
   generation: string;
   expectedPubky?: string;
+  /**
+   * Signed-in pubky the link names (`spk`), so Pubky Ring opens it instead of its picker.
+   * Only for links shown to Ring or Bitkit: Pubky Passport rejects unknown link parameters.
+   */
+  expectedSigner?: string;
   inviteCode?: string;
   fresh?: boolean;
   xCallback?: XCallbackParams;
+  /**
+   * Passkey sign-in through Pubky Ring as the OS passkey provider. The link is handed to Ring
+   * inside a WebAuthn request, so it uses signed approvals (no client secret in the link) and
+   * `getAuthClientId()` as client ID; `isPasskeyClientIdUsable()` gates the passkey path on
+   * `getAuthClientId() === getPasskeyRpId()`, matching Ring's requirement that `cid` equals the
+   * browser-verified rpId.
+   */
+  passkey?: boolean;
 }
 
 type PendingRecord = z.infer<typeof pendingSchema>;
@@ -49,6 +62,22 @@ function canResume(record: PendingRecord | null, context: string): record is Pen
     Date.now() >= record.createdAt &&
     Date.now() - record.createdAt < RESUME_WINDOW_MS
   );
+}
+
+function extractApprovalKeySecret(serialized: string): Uint8Array | undefined {
+  try {
+    const parsed = JSON.parse(serialized) as { approval_key_secret?: unknown };
+    if (
+      Array.isArray(parsed.approval_key_secret) &&
+      parsed.approval_key_secret.length === 32 &&
+      parsed.approval_key_secret.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 255)
+    ) {
+      return Uint8Array.from(parsed.approval_key_secret);
+    }
+  } catch {
+    // Best-effort UX hint key extraction; ignore malformed payloads.
+  }
+  return undefined;
 }
 
 export class GrantFlowService {
@@ -131,17 +160,21 @@ export class GrantFlowService {
     const inviteHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', inviteBytes)), (b) =>
       b.toString(16).padStart(2, '0'),
     ).join('');
+    const clientId = getAuthClientId();
+    const relay = getDefaultHttpRelay();
     const context = JSON.stringify({
       purpose: request.purpose,
       xCallback: request.xCallback,
       capabilities: request.capabilities,
       expectedPubky: request.expectedPubky,
+      expectedSigner: request.expectedSigner,
       generation: request.generation,
-      clientId: getAuthClientId(),
+      clientId,
+      passkey: request.passkey === true,
       homeserver: getHomeserver(),
       environment: getDeployEnv(),
       testnet: getTestnet(),
-      relay: getDefaultHttpRelay(),
+      relay,
       inviteHash,
     });
     if (version !== this.version) throw createCanceledError();
@@ -154,7 +187,7 @@ export class GrantFlowService {
     // background so an approval made there completes at once. The ACK watch starts before the flow so it sees a
     // resumed flow's listener collect an approval the relay already holds.
     const releaseWhileHidden = isIosDevice() && !request.xCallback;
-    const acks = releaseWhileHidden ? watchRelayAcks(getDefaultHttpRelay()) : null;
+    const acks = releaseWhileHidden ? watchRelayAcks(relay) : null;
     let owner: FlowOwner | null = null;
     let flow: GrantAuthFlow | undefined;
     const assertCurrent = () => {
@@ -164,8 +197,9 @@ export class GrantFlowService {
       const tabRecord = this.read();
       // Only delegated sign-in can recover across a process restart. Local keys and popup/signup/upgrade
       // attempts retain their existing tab-scoped lifetime and binding.
-      const durable = request.purpose === 'signin' && !request.xCallback;
-      let saved = !request.fresh && canResume(tabRecord, context) ? tabRecord : null;
+      // A passkey request is bound to one WebAuthn ceremony, so it is never resumed after a reload.
+      const durable = request.purpose === 'signin' && !request.xCallback && !request.passkey;
+      let saved = !request.fresh && !request.passkey && canResume(tabRecord, context) ? tabRecord : null;
       if (durable) {
         const candidates = await PendingGrantStore.getCandidates(context, previous?.id ?? tabRecord?.id);
         assertCurrent();
@@ -277,9 +311,11 @@ export class GrantFlowService {
             ? AuthFlowKind.signup(PublicKey.from(getHomeserver()), request.inviteCode)
             : AuthFlowKind.signin();
         flow = await sdk.startGrantAuthFlow(request.capabilities, kind, {
-          clientId: getAuthClientId(),
-          relay: getDefaultHttpRelay(),
+          clientId,
+          relay,
           xCallback: request.xCallback,
+          expectedSigner: request.expectedSigner,
+          ...(request.passkey ? { approvalFormat: 'signedApprovalV1' as const } : {}),
         });
         assertCurrent();
         try {
@@ -296,7 +332,11 @@ export class GrantFlowService {
           owner.lease = undefined;
         }
         assertCurrent();
-        sessionStorage.setItem(PENDING_KEY, JSON.stringify(record));
+        // Passkey flows are one-shot and never resume across reloads; keep ephemeral key material
+        // out of sessionStorage (in-memory `serialized` still handles iOS hide/network resume).
+        if (!request.passkey) {
+          sessionStorage.setItem(PENDING_KEY, JSON.stringify(record));
+        }
       } else {
         assertCurrent();
         // Preserve original age across process recovery; sessionStorage is only the tab's preferred record.
@@ -326,7 +366,13 @@ export class GrantFlowService {
       });
       const owned = owner!;
       owned.cancel = approval.cancel;
-      const awaitApproval = approval.awaitApproval.finally(() => acks?.stop());
+      const awaitApproval = approval.awaitApproval
+        .catch((error: unknown) => {
+          // The relay delivered the wrong key's approval and the SDK refused it, so this request is spent.
+          if (isAuthApprovalMismatchError(error)) this.discard(owned);
+          throw error;
+        })
+        .finally(() => acks?.stop());
       // Keep ownership until adoption or explicit cancellation, including after a retryable exchange failure.
       // A retry releases it at start; a terminated page releases it through the browser's Web Locks lifecycle.
       void awaitApproval.catch(() => {});
@@ -338,6 +384,9 @@ export class GrantFlowService {
           this.discard(owned);
         },
         completeAuthFlow: () => this.discard(owned),
+        relay,
+        flowId: owned.id,
+        ...(request.passkey ? { reportDecryptKey: extractApprovalKeySecret(serialized) } : {}),
       };
     } catch (error) {
       flow?.free();

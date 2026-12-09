@@ -20,6 +20,12 @@ import { ProfileFollowingPage } from '@/templates/Profile/Following/ProfileFollo
 import { ProfileFriendsPage } from '@/templates/Profile/Friends/ProfileFriendsPage';
 import { ProfileTaggedPage } from '@/templates/Profile/Tagged/ProfileTaggedPage';
 import { ProfileCollectionsPage } from '@/templates/Profile/Collections/ProfileCollectionsPage';
+import { ProfileOverviewPage } from '@/templates/Profile/Profile/ProfileOverviewPage';
+
+import { page } from 'vitest/browser';
+import { NextIntlClientProvider } from 'next-intl';
+import { StatusPickerWrapper } from '@/molecules/StatusPicker/StatusPickerWrapper/StatusPickerWrapper';
+import indonesian from '../../../../messages/id.json';
 
 const routeState = vi.hoisted(() => ({
   pathname: '/profile',
@@ -41,6 +47,23 @@ function withEmptyCollections() {
 
   afterEach(() => {
     feedState.emptyCollections = false;
+  });
+}
+
+// #3205: a 100-character title with no spaces has nowhere to break.
+const longLinkState = vi.hoisted(() => ({
+  enabled: false,
+  title: 'ABCD'.repeat(25),
+}));
+
+/** Registers describe-scoped hooks that replace every profile's links with one long-titled link. */
+function withLongLinkTitle() {
+  beforeEach(() => {
+    longLinkState.enabled = true;
+  });
+
+  afterEach(() => {
+    longLinkState.enabled = false;
   });
 }
 
@@ -651,11 +674,12 @@ vi.mock('@/hooks/useUserProfile/useUserProfile', async () => {
   return {
     useUserProfile: (userId: string) => {
       if (!userId) return EMPTY;
-      const cached = cache.get(userId);
+      const cacheKey = `${longLinkState.enabled}:${userId}`;
+      const cached = cache.get(cacheKey);
       if (cached) return cached;
       const details = f.profiles[userId];
       if (!details) {
-        cache.set(userId, EMPTY);
+        cache.set(cacheKey, EMPTY);
         return EMPTY;
       }
       const result = {
@@ -667,11 +691,13 @@ vi.mock('@/hooks/useUserProfile/useUserProfile', async () => {
           status: details.status ?? '',
           avatarUrl: undefined,
           link: `/profile/${details.id}`,
-          links: details.links,
+          links: longLinkState.enabled
+            ? [{ title: longLinkState.title, url: `https://example.com/${details.id}` }]
+            : details.links,
         },
         isLoading: false as const,
       };
-      cache.set(userId, result);
+      cache.set(cacheKey, result);
       return result;
     },
   };
@@ -888,6 +914,28 @@ function resetVrtRootScroll() {
   window.scrollTo(0, 0);
 }
 
+it.each([
+  ['desktop', VRT_VIEWPORT_DESKTOP],
+  ['mobile', VRT_VIEWPORT_MOBILE],
+] as const)('shows Indonesian profile statuses on %s and saves the preset key', async (_, viewport) => {
+  const onChange = vi.fn();
+  const screen = await renderForVRT(
+    <NextIntlClientProvider locale="id" messages={indonesian} timeZone="UTC">
+      <StatusPickerWrapper emoji="🌴" status="vacationing" onStatusChange={onChange} />
+    </NextIntlClientProvider>,
+    { viewport },
+  );
+  await screen.getByRole('button', { name: /Sedang berlibur/ }).click();
+  const picker = page.getByRole('dialog');
+  for (const [key, label] of Object.entries(indonesian.ProfileStatus)) {
+    if (key !== 'loading') await expect.element(picker.getByText(label, { exact: true })).toBeVisible();
+  }
+  await picker.getByRole('button', { name: /Sedang bekerja/ }).click();
+  await expect.element(picker).not.toBeInTheDocument();
+  expect(onChange).toHaveBeenCalledWith('working');
+  await expect.element(screen.getByRole('button', { name: /Sedang bekerja/ })).toBeVisible();
+});
+
 describe('Own profile — notifications — visual regression', () => {
   it('renders notifications at desktop viewport', async () => {
     const screen = await renderOwnProfileTab('/profile', <ProfileNotificationsPage />, VRT_VIEWPORT_DESKTOP);
@@ -959,6 +1007,24 @@ describe('Own profile — posts — visual regression', () => {
     expect(nameStyle.marginBottom).toBe('-9px');
     expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
     expect(name.getBoundingClientRect().right).toBeLessThan(statusEmoji.getBoundingClientRect().left);
+  });
+});
+
+describe('Own profile — long link title — visual regression', () => {
+  withLongLinkTitle();
+
+  it('wraps the title in the sidebar at desktop viewport', async () => {
+    const screen = await renderOwnProfileTab('/profile/posts', <ProfilePostsPage />, VRT_VIEWPORT_DESKTOP);
+    await expect.element(screen.getByRole('feed').first()).toBeVisible();
+    await expect.element(screen.getByText(/The round-trip used to be the whole conversation/)).toBeVisible();
+    await expect.element(screen.getByRole('link', { name: longLinkState.title })).toBeVisible();
+    await matchVrtFrameScreenshot('own-profile-long-link-title-desktop');
+  });
+
+  it('wraps the title on the profile tab at mobile viewport', async () => {
+    const screen = await renderOwnProfileTab('/profile/profile', <ProfileOverviewPage />, VRT_VIEWPORT_MOBILE);
+    await expect.element(screen.getByRole('link', { name: longLinkState.title })).toBeVisible();
+    await matchVrtFrameScreenshot('own-profile-long-link-title-mobile');
   });
 });
 

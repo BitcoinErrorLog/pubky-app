@@ -99,7 +99,7 @@ describe('InputField', () => {
 
   it.each([
     ['success', ['border-brand', 'text-brand']],
-    ['error', ['border-red-500', 'text-red-500']],
+    ['error', ['border-destructive', 'text-error-foreground']],
   ] as const)('applies status=%s classes', (status, classNames) => {
     render(<InputField value="test" status={status} />);
     expect(screen.getByTestId('input').parentElement).toHaveClass(...classNames);
@@ -111,7 +111,7 @@ describe('InputField', () => {
 
     expect(screen.getByTestId('loading-icon')).toBeInTheDocument();
     const input = screen.getByTestId('input');
-    expect(input).toHaveValue('Loading...');
+    expect(input).toHaveValue('Loading');
     expect(input).toBeDisabled();
     expect(input.parentElement).toHaveClass('border-brand', 'text-brand');
   });

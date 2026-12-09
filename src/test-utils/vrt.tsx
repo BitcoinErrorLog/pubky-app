@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ScreenshotMatcherOptions } from '@vitest/browser/context';
+import { NextIntlClientProvider } from 'next-intl';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
 import { type Locator, page } from 'vitest/browser';
@@ -7,6 +8,7 @@ import { render } from 'vitest-browser-react';
 import { TooltipProvider } from '@/atoms/Tooltip/Tooltip';
 import { THEME_CLASSES } from '@/config/theme';
 import { TOOLTIP_DELAY_MS } from '@/config/ui';
+import messages from '../../messages/en-US.json';
 import { freezeNow } from './vrt.clock';
 import { VRT_CAPTURE_MAX_SIZE, type VrtViewport } from './vrt.viewports';
 
@@ -29,7 +31,7 @@ export const VRT_ROOT_TESTID = 'vrt-root';
  *
  * Playwright leaves the cursor in the centre of the body by default. On a
  * small mobile viewport that can land on an action button, so the
- * screenshot captures the `:hover` state (e.g. `bg-brand/30` instead of
+ * screenshot captures the `:hover` state (e.g. `bg-brand/32` instead of
  * `bg-brand/16`). `page.unhover()` is not enough — it moves the cursor to
  * the body, which can still sit over a centre-screen button.
  *
@@ -89,9 +91,36 @@ export async function matchVrtFrameScreenshot(name: string, options?: Screenshot
   await withCaptureScale(() => expect(page.elementLocator(document.documentElement)).toMatchScreenshot(name, options));
 }
 
+interface VrtElementCaptureOptions extends ScreenshotMatcherOptions {
+  /**
+   * Element to hold in `:hover` for the capture. The capture scale moves the
+   * iframe out from under a pointer placed before it, so the hover is applied
+   * inside the scaled frame and confirmed before the screenshot.
+   */
+  hover?: Locator;
+}
+
+const HOVER_READY_TIMEOUT_MS = 5_000;
+
 /** Element-level counterpart of `matchVrtFrameScreenshot` (e.g. RepostHeader crops), at the same capture scale. */
-export async function matchVrtElementScreenshot(locator: Locator, name: string, options?: ScreenshotMatcherOptions) {
-  await withCaptureScale(() => expect(locator).toMatchScreenshot(name, options));
+export async function matchVrtElementScreenshot(
+  locator: Locator,
+  name: string,
+  { hover, ...options }: VrtElementCaptureOptions = {},
+) {
+  await withCaptureScale(async () => {
+    if (hover) {
+      await hover.hover({ timeout: HOVER_READY_TIMEOUT_MS });
+      const target = hover.element();
+      await vi.waitFor(
+        () => {
+          if (!target.matches(':hover')) throw new Error(`VRT hover target lost :hover before capture (${name})`);
+        },
+        { timeout: HOVER_READY_TIMEOUT_MS },
+      );
+    }
+    await expect(locator).toMatchScreenshot(name, options);
+  });
 }
 
 /**
@@ -144,13 +173,15 @@ function VRTProviders({ children, viewport, queryClient }: VRTProvidersProps) {
   };
 
   return (
-    <TooltipProvider delayDuration={TOOLTIP_DELAY_MS}>
-      <QueryClientProvider client={queryClient}>
-        <div data-testid={VRT_ROOT_TESTID} style={rootStyle}>
-          {children}
-        </div>
-      </QueryClientProvider>
-    </TooltipProvider>
+    <NextIntlClientProvider locale="en-US" messages={messages} timeZone="UTC">
+      <TooltipProvider delayDuration={TOOLTIP_DELAY_MS}>
+        <QueryClientProvider client={queryClient}>
+          <div data-testid={VRT_ROOT_TESTID} style={rootStyle}>
+            {children}
+          </div>
+        </QueryClientProvider>
+      </TooltipProvider>
+    </NextIntlClientProvider>
   );
 }
 
@@ -194,11 +225,13 @@ export async function renderForVRT(ui: ReactNode, options: RenderForVRTOptions) 
       mutations: { retry: false },
     },
   });
-  const screen = render(
-    <VRTProviders viewport={options.viewport} queryClient={queryClient}>
-      {ui}
-    </VRTProviders>,
-  );
+  const screen = await render(ui, {
+    wrapper: ({ children }) => (
+      <VRTProviders viewport={options.viewport} queryClient={queryClient}>
+        {children}
+      </VRTProviders>
+    ),
+  });
   // Inter Tight is loaded in vrt.setup.ts before any test. This only covers a
   // face that starts loading with the render (font-display: block). An
   // unbounded `document.fonts.ready` can sit for the whole 30s test budget

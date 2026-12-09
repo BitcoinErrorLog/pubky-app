@@ -946,6 +946,7 @@ export class AuthController {
     const result = (async () => {
       const flow = await AuthApplication.startGrantFlow(request);
       if (epoch !== this.epoch) {
+        flow.reportDecryptKey?.fill(0);
         void flow.awaitApproval.then((session) => AuthApplication.retainUnusedSession(session)).catch(() => {});
         flow.cancelAuthFlow();
         throw createCanceledError();
@@ -1079,6 +1080,7 @@ export class AuthController {
     return this.wrapAuthFlow({
       purpose: 'signin',
       expectedPubky,
+      expectedSigner: expectedPubky,
       capabilities: getHomeserverCapabilities(),
       generation: state.generation,
       fresh,
@@ -1119,6 +1121,7 @@ export class AuthController {
       fresh,
       generation: state.generation,
       expectedPubky: state.currentUserPubky,
+      expectedSigner: state.currentUserPubky,
     });
   }
 
@@ -1146,12 +1149,39 @@ export class AuthController {
     );
   }
 
-  /** Completes the specific Passport approval after its hook has stopped the popup timers. */
+  /**
+   * Generates the sign-in request handed to Pubky Ring through a WebAuthn passkey request.
+   * Adoption is deferred like Passport's: the caller first checks that the passkey's userHandle
+   * names the pubky that approved, then calls `initializeAuthenticatedSession`.
+   */
+  static async getPasskeyAuthUrl(expectedPubky?: string): Promise<TGenerateAuthUrlResult> {
+    const state = useAuthStore.getState();
+    return this.wrapAuthFlow(
+      {
+        purpose: 'signin',
+        expectedPubky,
+        expectedSigner: expectedPubky,
+        capabilities: getHomeserverCapabilities(),
+        generation: state.generation,
+        fresh: true,
+        passkey: true,
+      },
+      true,
+    );
+  }
+
+  /** Completes the specific Passport or passkey approval after its hook has run its own checks. */
   static async initializeAuthenticatedSession({ session }: THomeserverSessionResult): Promise<void> {
     const adopt = this.pendingSessionAdoptions.get(session);
     this.pendingSessionAdoptions.delete(session);
     if (!adopt) throw createCanceledError();
     await adopt();
+  }
+
+  /** Retains an unadopted deferred approval in SDK storage and drops its pending adoption. */
+  static async retainUnusedSession({ session }: THomeserverSessionResult): Promise<void> {
+    this.pendingSessionAdoptions.delete(session);
+    await AuthApplication.retainUnusedSession(session);
   }
 
   /** Uses the grant upgrade while keeping the merged Locks UI's entry point. */

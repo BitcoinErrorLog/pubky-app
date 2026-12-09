@@ -125,6 +125,29 @@ describe('HomeserverService.migrateToSocialV1', () => {
     expect(report.error?.code).toBe('ABORTED');
   });
 
+  it('aborts before copying when onLegacyDataFound is set and the 0.x tree is non-empty', async () => {
+    const onLegacyDataFound = vi.fn();
+
+    const report = await HomeserverService.migrateToSocialV1({ session, onLegacyDataFound });
+
+    expect(onLegacyDataFound).toHaveBeenCalledTimes(1);
+    expect(report.status).toBe('aborted');
+    expect(report.error?.code).toBe('ABORTED');
+    expect(await homeserver.session.storage.exists(V1_PROFILE)).toBe(false);
+    expect(await homeserver.session.storage.exists(SOCIAL_MIGRATION_FLAG_PATH)).toBe(false);
+  });
+
+  it('writes the flag without calling onLegacyDataFound when the 0.x tree is empty', async () => {
+    await homeserver.session.storage.delete(LEGACY_PROFILE);
+    const onLegacyDataFound = vi.fn();
+
+    const report = await HomeserverService.migrateToSocialV1({ session, onLegacyDataFound });
+
+    expect(onLegacyDataFound).not.toHaveBeenCalled();
+    expect(report.status).toBe('done');
+    expect(await homeserver.session.storage.exists(SOCIAL_MIGRATION_FLAG_PATH)).toBe(true);
+  });
+
   it('runs unlocked without Web Locks', async () => {
     Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
 
@@ -255,10 +278,35 @@ describe('HomeserverService.migrateToSocialV1 on a 0.x article', () => {
       'Intro\n\n![inline](attachment:0)\n\nBetween\n\n![clip](attachment:1)\n\n![inline again](attachment:0)',
     );
 
-    // Shape A, not A': the renumbered body names slot 0, so the slots index the attachments as stored
+    // Shape A: the slots index the attachments as stored, so each renumbered reference finds its file
     expect(resolveArticleCover({ content: post.content, attachments: post.attachments.map(({ uri }) => uri) })).toEqual(
       { cover: cover.v1, slots: [image.v1, video.v1], legacyCoverSlot: false, coverCandidate: null },
     );
+  });
+
+  it('reads the file a lone reference above slot 1 names, one slot down after the promotion (rule A)', async () => {
+    const cover = await seedLegacyFile(8, 'image/png', 'cover.png');
+    const first = await seedLegacyFile(9, 'image/png', 'first.png');
+    const second = await seedLegacyFile(10, 'image/png', 'second.png');
+
+    // The body leaves slot 1 alone: its only reference is the third file
+    const { post, article } = await migrateArticle('Intro\n\n![second](attachment:2)', [
+      cover.legacy,
+      first.legacy,
+      second.legacy,
+    ]);
+
+    expect(article.cover_image).toBe(cover.v1);
+    expect(article.body).toBe('Intro\n\n![second](attachment:1)');
+    expect(post.attachments.map(({ uri }) => uri)).toEqual([first.v1, second.v1]);
+
+    // The copy names no slot 0, and the reference still finds the file the 0.x article meant
+    const { slots } = resolveArticleCover({
+      content: post.content,
+      attachments: post.attachments.map(({ uri }) => uri),
+    });
+    expect(slots).toEqual([first.v1, second.v1]);
+    expect(slots[1]).toBe(second.v1);
   });
 
   it('keeps a referenced slot 0 inline, with no cover and the body as written (rule B)', async () => {
@@ -358,5 +406,78 @@ describe('HomeserverService.getBytesIfExists with an explicit session', () => {
     await expect(
       HomeserverService.getBytesIfExists('pubky://8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo/priv/x', other),
     ).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+  });
+});
+
+describe('HomeserverService.list with an explicit session', () => {
+  const owner = 'o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo';
+  const sessionFor = (list: (...args: unknown[]) => Promise<string[]>): Session =>
+    asOpaque<Session>({ info: { publicKey: { z32: () => owner }, capabilities: ['/:rw'] }, storage: { list } });
+
+  afterEach(() => useAuthStore.getState().reset());
+
+  it('lists through the given session while the store holds none', async () => {
+    const entry = `pubky://${owner}/pub/pubky.app/profile.json`;
+    const list = vi.fn(async () => [entry]);
+    useAuthStore.getState().reset();
+
+    const result = await HomeserverService.list({
+      baseDirectory: `pubky://${owner}/pub/pubky.app/`,
+      limit: 1,
+      session: sessionFor(list),
+    });
+
+    expect(list).toHaveBeenCalledWith('/pub/pubky.app/', null, false, 1, false);
+    expect(result).toEqual([entry]);
+  });
+
+  it('returns an empty list on a 404 and throws on a refused listing', async () => {
+    const missing = sessionFor(async () => {
+      throw { name: 'RequestError', message: 'Not Found', data: { statusCode: 404 } };
+    });
+    expect(
+      await HomeserverService.list({
+        baseDirectory: `pubky://${owner}/pub/pubky.app/`,
+        limit: 1,
+        session: missing,
+      }),
+    ).toEqual([]);
+
+    const refused = sessionFor(async () => {
+      throw { name: 'RequestError', message: 'Forbidden', data: { statusCode: 403 } };
+    });
+    await expect(
+      HomeserverService.list({
+        baseDirectory: `pubky://${owner}/pub/pubky.app/`,
+        limit: 1,
+        session: refused,
+      }),
+    ).rejects.toMatchObject({ context: expect.objectContaining({ statusCode: 403 }) });
+  });
+
+  it('throws on a 401 instead of reading the directory as empty', async () => {
+    const expired = sessionFor(async () => {
+      throw { name: 'AuthenticationError', message: 'Unauthorized', data: { statusCode: 401 } };
+    });
+    await expect(
+      HomeserverService.list({
+        baseDirectory: `pubky://${owner}/pub/pubky.app/`,
+        limit: 1,
+        session: expired,
+      }),
+    ).rejects.toMatchObject({
+      code: AuthErrorCode.SESSION_EXPIRED,
+    });
+  });
+
+  it("refuses another owner's URL for the given session", async () => {
+    const other = sessionFor(async () => []);
+    await expect(
+      HomeserverService.list({
+        baseDirectory: 'pubky://8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo/pub/pubky.app/',
+        limit: 1,
+        session: other,
+      }),
+    ).rejects.toMatchObject({ code: AuthErrorCode.UNAUTHORIZED });
   });
 });

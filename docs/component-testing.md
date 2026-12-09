@@ -9,6 +9,10 @@ Snapshot tests (`toMatchSnapshot`, `toMatchInlineSnapshot`, `.snap` files) were 
 Each UI component should have a corresponding test file in the same directory.
 Example: `Button.tsx` → `Button.test.tsx`
 
+## Testing translations
+
+The unit setup in `src/config/test.ts` supplies real en-US messages and formatting through mocked `next-intl` hooks. A normal English rendering test needs no provider. To exercise another language, call `vi.unmock('next-intl')` at the top level of the test file and render the component inside `NextIntlClientProvider` with the target locale, catalog, and time zone. Test interpolated names and interactive rich-text links in their rendered context.
+
 ## Unit Test Structure
 
 ### Sanity Tests
@@ -36,10 +40,10 @@ it('handles click events', () => {
   expect(handleClick).toHaveBeenCalledTimes(1);
 });
 
-it('handles hover states correctly', () => {
+it('uses the default button hover fill', () => {
   render(<Button variant="default">Hover Button</Button>);
   const button = screen.getByRole('button');
-  expect(button).toHaveClass('hover:!bg-brand/30');
+  expect(button).toHaveClass('hover:!bg-brand/32');
 });
 ```
 

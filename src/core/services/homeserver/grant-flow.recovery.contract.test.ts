@@ -4,6 +4,8 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_CAPABILITIES, getAuthClientId } from '@/config/auth';
 import { getDefaultHttpRelay } from '@/config/network';
+import { isAuthApprovalMismatchError } from '@/libs/error/auth-flow-canceled';
+import { AuthErrorCode } from '@/libs/error/error.codes';
 import { createTestWebLocks } from '@/test-utils/web-locks';
 import { type GrantFlowRequest, GrantFlowService } from './grant-flow';
 
@@ -23,11 +25,13 @@ const IPHONE_UA =
 
 type GrantClaims = { iss: string; cnf: string; client_id: string; caps: string[]; jti: string; exp: number };
 const decodeClaims = (jws: string): GrantClaims => JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString());
-const response = (url: string, body: BodyInit | null) =>
-  Object.defineProperty(new Response(body, { headers: { 'Content-Type': 'application/json' } }), 'url', { value: url });
+const response = (url: string, body: BodyInit | null, status = 200) =>
+  Object.defineProperty(new Response(body, { status, headers: { 'Content-Type': 'application/json' } }), 'url', {
+    value: url,
+  });
 
 /** In-memory HTTP boundary; signing, encryption, SDK state, PKARR validation and PoP signing remain real. */
-function createRelayFixture() {
+function createRelayFixture(exchangeRejection?: string) {
   const queued = new Map<string, ArrayBuffer>();
   const waiting = new Map<string, (body: ArrayBuffer) => void>();
   const requests: { method: string; url: string; aborted: boolean }[] = [];
@@ -95,6 +99,7 @@ function createRelayFixture() {
     } finally {
       publicKey.free();
     }
+    if (exchangeRejection) return response(request.url, exchangeRejection, 401);
     const now = Math.floor(Date.now() / 1_000);
     return response(
       request.url,
@@ -227,4 +232,66 @@ describe('pending grant recovery after page storage is lost (real SDK)', () => {
       signer.free();
     }
   }, 10_000);
+});
+
+describe('the homeserver rejects the approval proof (real SDK)', () => {
+  it.each([
+    ['Invalid PoP proof: PoP timestamp out of range', AuthErrorCode.DEVICE_CLOCK_SKEW],
+    ['PoP nonce already used', AuthErrorCode.SESSION_EXPIRED],
+  ])('maps a 401 with %s to %s', async (reason, code) => {
+    const relay = createRelayFixture(reason);
+    vi.stubGlobal('fetch', relay.fetch);
+    const sdk = new Pubky();
+    const flow = await GrantFlowService.start(sdk, {
+      purpose: 'signin',
+      capabilities: APP_CAPABILITIES,
+      generation: '',
+      fresh: true,
+    });
+    const signer = sdk.signer(Keypair.fromSecret(new Uint8Array(32)));
+    try {
+      await signer.approveAuthRequest(flow.authorizationUrl);
+      await expect(flow.awaitApproval).rejects.toMatchObject({ code, operation: 'awaitApproval' });
+      expect(relay.exchanges).toHaveLength(1);
+    } finally {
+      flow.cancelAuthFlow();
+      signer.free();
+    }
+  });
+});
+
+describe('an approval from another key on a link that names the signer (real SDK)', () => {
+  it('rejects as an approval mismatch, not an expired session, and drops the pending flow', async () => {
+    const relay = createRelayFixture();
+    vi.stubGlobal('fetch', relay.fetch);
+    const sdk = new Pubky();
+    const flow = await GrantFlowService.start(sdk, {
+      purpose: 'signin',
+      capabilities: APP_CAPABILITIES,
+      generation: '',
+      fresh: true,
+      expectedSigner: USER,
+    });
+    expect(sessionStorage.getItem('pubky-app-pending-grant-v1')).not.toBeNull();
+    // An older Ring or Bitkit ignores `spk` and approves with the key it holds; a current signer refuses the link.
+    const unhinted = flow.authorizationUrl.replace(/([?&])spk=[^&]*(&|$)/, (_, lead: string, tail: string) =>
+      tail ? lead : '',
+    );
+    expect(unhinted).not.toBe(flow.authorizationUrl);
+    expect(unhinted).not.toContain('spk=');
+    const signer = sdk.signer(Keypair.fromSecret(new Uint8Array(32).fill(1)));
+    try {
+      await signer.approveAuthRequest(unhinted);
+      const error = await flow.awaitApproval.then(
+        () => null,
+        (rejection: unknown) => rejection,
+      );
+      expect(isAuthApprovalMismatchError(error)).toBe(true);
+      expect(relay.exchanges).toHaveLength(0);
+      expect(sessionStorage.getItem('pubky-app-pending-grant-v1')).toBeNull();
+    } finally {
+      flow.cancelAuthFlow();
+      signer.free();
+    }
+  });
 });
